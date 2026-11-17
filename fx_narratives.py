@@ -28,6 +28,7 @@ import time
 import requests
 
 import config
+import news
 
 # instrument shorthand (as used in the captions) -> canonical symbol
 _SHORT = {"EU": "EURUSD", "EURUSD": "EURUSD", "GU": "GBPUSD", "GBPUSD": "GBPUSD",
@@ -332,7 +333,7 @@ def _limit_zones(instrument: str, p, zones: list[dict]) -> list[dict]:
 def _bias_emoji(bias: str) -> str:
     return {"bullish": "📈", "bearish": "📉"}.get(bias, "🧭")
 
-def _near_msg(z: dict, p: float) -> str:
+def _near_msg(z: dict, p: float, news_warning: str = "") -> str:
     ins = z["instrument"]
     away = _pips_away(ins, p, z)
     lines = [f"⚠️ *{ins} — approaching area of interest*",
@@ -340,6 +341,8 @@ def _near_msg(z: dict, p: float) -> str:
              f"💵 Price:  `{_fmt(ins, p)}`  ({away:.0f} pips away)"]
     if z.get("bias") and z["bias"] != "?":
         lines.append(f"{_bias_emoji(z['bias'])} Bias:  {z['bias']}")
+    if news_warning:
+        lines.append(news_warning)
     return "\n".join(lines)
 
 
@@ -535,7 +538,6 @@ def register(user_client, bot_client, notify):
             lines.append(f"\n🔔 I'll alert within {config.FX_NEAR_PIPS:g} pips, and again when "
                          f"price reaches it (then it clears itself).")
             try:
-                import news
                 nl = await asyncio.to_thread(news.context_line, instrument, 240)
                 if nl:
                     lines.append(nl)
@@ -953,7 +955,9 @@ async def run(bot_client, notify):
                     dist = min(abs(p - z["low"]), abs(p - z["high"]))
                     # NEARING: within N pips, announced once
                     if dist <= near and not z.get("near_notified"):
-                        await _alert(_near_msg(z, p))
+                        warning = await asyncio.to_thread(
+                            news.context_line, z["instrument"], 30)
+                        await _alert(_near_msg(z, p, warning))
                         z["near_notified"] = True
                         changed = True
                     elif dist > near * 2 and z.get("near_notified"):
