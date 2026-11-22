@@ -155,7 +155,11 @@ def _rss_fallback() -> list[dict] | None:
 
         successful_feeds += 1
         for item in root.iter():
-            if item.tag.rsplit("}", 1)[-1].lower() not in ("item", "entry"):
+            tag = item.tag
+            if not isinstance(tag, str):
+                continue
+            local_name = tag.split("}", 1)[-1] if tag.startswith("{") else tag
+            if local_name.lower() not in ("item", "entry"):
                 continue
             title = _element_text(item, "title")
             description = _element_text(item, "description") or _element_text(item, "summary")

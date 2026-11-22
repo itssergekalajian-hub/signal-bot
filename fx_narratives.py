@@ -144,23 +144,43 @@ def _gemini_keys() -> list[str]:
     return [k.strip() for k in (config.GEMINI_API_KEY or "").split(",") if k.strip()]
 
 
-def _gemini_call(body: dict, models: list[str] | None = None):
+def _gemini_call(body: dict, models: list[str] | str | None = None):
     """Try each (key, model) until one returns 200. Returns parsed JSON or None.
 
     `models` pins the model list (e.g. a single fixed model for consistent trade
     decisions); default rotates GEMINI_MODELS for quota-resilient chart reading.
     Keys are always rotated for quota.
     """
-    use_models = models if models else _gemini_models()
+    if isinstance(models, str):
+        use_models = [model.strip() for model in models.split(",") if model.strip()]
+    else:
+        use_models = models if models else _gemini_models()
     for key in _gemini_keys():
         for model in use_models:
             url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
                    f"{model}:generateContent?key={key}")
+            request_body = body
+            if model.lower().startswith("gemini-3.8"):
+                request_body = dict(body)
+                generation_config = dict(body.get("generationConfig") or {})
+                generation_config["maxOutputTokens"] = max(
+                    4096, int(generation_config.get("maxOutputTokens", 0) or 0))
+                request_body["generationConfig"] = generation_config
             try:
-                r = requests.post(url, json=body, timeout=40)
-                if r.status_code != 200:      # 429 quota / 404 unavailable -> next combo
+                r = requests.post(url, json=request_body, timeout=40)
+                if r.status_code == 404:
                     continue
-                return r.json()
+                if r.status_code != 200:
+                    continue
+                response = r.json()
+                for candidate in response.get("candidates", []):
+                    content = candidate.get("content", {})
+                    parts = content.get("parts", [])
+                    content["parts"] = [
+                        part for part in parts
+                        if not part.get("thought") and isinstance(part.get("text"), str)
+                    ]
+                return response
             except Exception:  # noqa: BLE001 — network/parse -> next combo
                 continue
     return None

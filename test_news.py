@@ -78,6 +78,25 @@ class NewsTests(unittest.TestCase):
         self.assertEqual({event["country"] for event in events}, {"USD", "JPY"})
         self.assertTrue(all(event["source"] == "rss" for event in events))
 
+    def test_rss_fallback_parses_namespaced_item_and_entry_elements(self):
+        published = format_datetime(datetime.now(timezone.utc))
+        namespaced_item = (
+            '<rss xmlns:f="urn:fx"><channel><f:item><f:title>US CPI release</f:title>'
+            f"<f:pubDate>{published}</f:pubDate></f:item></channel></rss>"
+        ).encode()
+        namespaced_entry = (
+            '<feed xmlns="urn:atom"><entry><title>Bank of England rate decision</title>'
+            f"<updated>{published}</updated></entry></feed>"
+        ).encode()
+
+        with patch.object(news.requests, "get", side_effect=[
+                _Response(content=namespaced_item),
+                _Response(content=namespaced_entry),
+        ]):
+            events = news._rss_fallback()
+
+        self.assertEqual({event["country"] for event in events}, {"USD", "GBP"})
+
     def test_context_line_warns_for_matching_event_within_30_minutes(self):
         event_time = datetime.now(timezone.utc) + timedelta(minutes=20)
         news._cache.update(ts=datetime.now().timestamp(), data=[{
