@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -59,6 +60,46 @@ class GeminiResilienceTests(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertEqual(gemini_call.call_args.kwargs["models"], config.GEMINI_MODELS)
+
+
+class AnalystValidationTests(unittest.TestCase):
+    def test_judge_ignores_thought_text_and_accepts_valid_long_geometry(self):
+        response = {"candidates": [{"content": {"parts": [
+            {"text": "not JSON", "thought": True},
+            {"text": '{"take": true, "direction": "long", "entry": 100, '
+                     '"stop": 99, "target": 102.8, "confidence": 8}'},
+        ]}}]}
+        with patch.object(analyst, "_gemini_call", return_value=response):
+            verdict = analyst.judge_setup(b"", "image/jpeg", "EURUSD", "", 100)
+
+        self.assertTrue(verdict["take"])
+        self.assertEqual(verdict["direction"], "long")
+
+    def test_judge_accepts_exact_minimum_reward_to_risk(self):
+        response = {"candidates": [{"content": {"parts": [
+            {"text": '{"take": true, "direction": "long", "entry": 100, '
+                     '"stop": 99, "target": 101.8}'},
+        ]}}]}
+        with patch.object(analyst, "_gemini_call", return_value=response):
+            verdict = analyst.judge_setup(b"", "image/jpeg", "EURUSD", "", 100)
+
+        self.assertTrue(verdict["take"])
+
+    def test_judge_rejects_bad_geometry_or_reward_to_risk_below_1_8(self):
+        invalid_verdicts = [
+            {"take": True, "direction": "long", "entry": 100,
+             "stop": 99, "target": 101.79},
+            {"take": True, "direction": "short", "entry": 100,
+             "stop": 99, "target": 98},
+        ]
+        for verdict_data in invalid_verdicts:
+            response = {"candidates": [{"content": {"parts": [
+                {"text": json.dumps(verdict_data)},
+            ]}}]}
+            with self.subTest(verdict=verdict_data), \
+                    patch.object(analyst, "_gemini_call", return_value=response):
+                self.assertIsNone(
+                    analyst.judge_setup(b"", "image/jpeg", "EURUSD", "", 100))
 
 
 if __name__ == "__main__":

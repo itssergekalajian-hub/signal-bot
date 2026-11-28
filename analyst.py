@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import math
 
 import config
 from fx_narratives import _gemini_call
+
+_logger = logging.getLogger(__name__)
 
 
 def judge_setup(image_bytes: bytes, mime: str, instrument: str,
@@ -54,17 +58,41 @@ def judge_setup(image_bytes: bytes, mime: str, instrument: str,
     if not j:
         return None
     try:
-        v = json.loads(j["candidates"][0]["content"]["parts"][0]["text"])
+        parts = j["candidates"][0]["content"]["parts"]
+        response_text = next(
+            (part["text"] for part in parts
+             if isinstance(part, dict) and not part.get("thought")
+             and isinstance(part.get("text"), str)),
+            None)
+        if response_text is None:
+            _logger.warning("Gemini returned no non-thought text for %s", instrument)
+            return None
+        v = json.loads(response_text)
         out = {"take": bool(v.get("take")),
                "direction": str(v.get("direction", "")).lower(),
                "confidence": float(v.get("confidence", 0) or 0),
                "reason": str(v.get("reason", ""))[:200]}
         if out["take"]:
-            out["entry"] = float(v["entry"])
-            out["stop"] = float(v["stop"])
-            out["target"] = float(v["target"])
+            entry = float(v["entry"])
+            stop = float(v["stop"])
+            target = float(v["target"])
+            if not all(math.isfinite(value) for value in (entry, stop, target)):
+                _logger.warning("Gemini returned non-finite trade levels for %s", instrument)
+                return None
+            valid_geometry = (
+                out["direction"] == "long" and stop < entry < target
+                or out["direction"] == "short" and target < entry < stop
+            )
+            reward_to_risk = abs(target - entry) / max(abs(entry - stop), 1e-9)
+            if not valid_geometry or reward_to_risk + 1e-12 < 1.8:
+                _logger.warning(
+                    "Gemini trade rejected for %s: direction=%s reward_to_risk=%.3f",
+                    instrument, out["direction"], reward_to_risk)
+                return None
+            out.update(entry=entry, stop=stop, target=target)
         return out
-    except Exception:  # noqa: BLE001 — malformed verdict -> treat as no decision
+    except (KeyError, TypeError, ValueError, OverflowError):
+        _logger.warning("Could not parse Gemini verdict for %s", instrument, exc_info=True)
         return None
 
 

@@ -398,7 +398,8 @@ def _reached_msg(z: dict, p: float, zones: list[dict] | None = None) -> str:
 _delivery_warned = set()
 
 
-async def deliver(bot_client, notify, text: str, target: str | None = None) -> None:
+async def deliver(bot_client, notify, text: str, target: str | None = None,
+                  photo: bytes | None = None) -> None:
     """Send a notification to every destination in `target` (or FX_ALERT_TARGET).
 
     The target string is a comma-separated list; each item is one of:
@@ -417,16 +418,42 @@ async def deliver(bot_client, notify, text: str, target: str | None = None) -> N
     for tgt in targets:
         try:
             if tgt == "owner":
-                await notify(text)
+                if photo is not None:
+                    await bot_client.send_file(config.TG_OWNER_ID, photo, caption=text)
+                else:
+                    await notify(text)
             elif tgt == "channel":
                 from telethon.tl.types import PeerChannel
-                await bot_client.send_message(PeerChannel(config.FX_CHANNEL_ID), text,
-                                              reply_to=config.FX_ALERT_TOPIC)
+                destination = PeerChannel(config.FX_CHANNEL_ID)
+                if photo is not None:
+                    await bot_client.send_file(
+                        destination, photo, caption=text, reply_to=config.FX_ALERT_TOPIC)
+                else:
+                    await bot_client.send_message(destination, text,
+                                                  reply_to=config.FX_ALERT_TOPIC)
             else:
                 dest = int(tgt) if tgt.lstrip("-").isdigit() else tgt
-                await bot_client.send_message(dest, text)
+                if photo is not None:
+                    await bot_client.send_file(dest, photo, caption=text)
+                else:
+                    await bot_client.send_message(dest, text)
             delivered = True
         except Exception:  # noqa: BLE001 — can't reach this one -> warn once, keep going
+            if photo is not None:
+                try:
+                    if tgt == "owner":
+                        await notify(text)
+                    elif tgt == "channel":
+                        await bot_client.send_message(
+                            PeerChannel(config.FX_CHANNEL_ID), text,
+                            reply_to=config.FX_ALERT_TOPIC)
+                    else:
+                        dest = int(tgt) if tgt.lstrip("-").isdigit() else tgt
+                        await bot_client.send_message(dest, text)
+                    delivered = True
+                    continue
+                except Exception:  # noqa: BLE001 — text fallback failed too
+                    pass
             if tgt not in _delivery_warned:
                 _delivery_warned.add(tgt)
                 try:

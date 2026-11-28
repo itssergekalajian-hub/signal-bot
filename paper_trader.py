@@ -11,18 +11,27 @@ the channel trades it:
 Entry is at the confirmation price, stop just beyond the far edge of the zone,
 target PAPER_TP_R in R. Everything is logged in R, like the channel's own
 backtest, so results compare directly. No broker, no funds — pure simulation on
-live Yahoo prices.
+live Yahoo prices. New entries are capped per USD direction, prioritizing the
+best same-scan reward-to-risk setups, and entry alerts include annotated charts.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import os
 import secrets
 import time
 
 import config
 from fx_narratives import _PIP, _bias_emoji, _fmt, price, deliver, is_entry_zone
+
+_logger = logging.getLogger(__name__)
+_USD_QUOTE_PAIRS = {"EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "XAUUSD"}
+_USD_BASE_PAIRS = {"USDJPY", "USDCAD", "USDCHF"}
+_USD_ENTRY_LIMIT = 2
+_USD_ENTRY_WINDOW_SEC = 30 * 60
 
 
 def _load() -> list[dict]:
@@ -58,11 +67,14 @@ def add_setups(instrument: str, bias: str, zones: list[dict]) -> int:
             continue  # only trade FVG/OB entries, not reference levels
         if (instrument, round(lo, 5), round(hi, 5)) in live:
             continue  # already tracking this zone
-        cur.append({"id": secrets.token_hex(3), "instrument": instrument, "bias": bias,
-                    "label": str(z.get("label", "AOI")), "low": lo, "high": hi,
-                    "state": "watching", "entry": None, "sl": None, "tp": None,
-                    "be_moved": False, "result_R": None,
-                    "created": time.time(), "opened_at": None, "closed_at": None})
+        setup = {"id": secrets.token_hex(3), "instrument": instrument, "bias": bias,
+                 "label": str(z.get("label", "AOI")), "low": lo, "high": hi,
+                 "state": "watching", "entry": None, "sl": None, "tp": None,
+                 "be_moved": False, "result_R": None,
+                 "created": time.time(), "opened_at": None, "closed_at": None}
+        if "confidence" in z:
+            setup["confidence"] = z["confidence"]
+        cur.append(setup)
         n += 1
     if n:
         _save(cur)
@@ -75,6 +87,68 @@ def _pip(ins: str) -> float:
 
 def _fmtp(ins: str, v) -> str:
     return _fmt(ins, v) if v is not None else "—"
+
+
+def _usd_side(instrument: str, bias: str) -> str | None:
+    """Return the implied USD direction for a pair trade, or None if uncorrelated."""
+    if bias not in ("bullish", "bearish"):
+        return None
+    is_long = bias == "bullish"
+    if instrument in _USD_QUOTE_PAIRS:
+        return "USD_SHORT" if is_long else "USD_LONG"
+    if instrument in _USD_BASE_PAIRS:
+        return "USD_LONG" if is_long else "USD_SHORT"
+    return None
+
+
+def _entry_reward_to_risk(candidate: dict) -> float:
+    risk = abs(candidate["entry"] - candidate["sl"])
+    return abs(candidate["tp"] - candidate["entry"]) / max(risk, 1e-9)
+
+
+def _candidate_confidence(candidate: dict) -> float:
+    value = candidate.get("confidence", candidate["setup"].get("confidence"))
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return float("-inf")
+    return confidence if math.isfinite(confidence) else float("-inf")
+
+
+def _select_entry_candidates(candidates: list[dict], rows: list[dict], now: float,
+                             limit: int = _USD_ENTRY_LIMIT,
+                             window_sec: float = _USD_ENTRY_WINDOW_SEC) -> list[dict]:
+    """Apply the rolling USD exposure cap, choosing strongest same-scan setups."""
+    groups = {}
+    selected = []
+    for index, candidate in enumerate(candidates):
+        setup = candidate["setup"]
+        side = _usd_side(setup["instrument"], setup["bias"])
+        if side is None:
+            selected.append((index, candidate))
+        else:
+            groups.setdefault(side, []).append((index, candidate))
+
+    used = {side: 0 for side in groups}
+    for row in rows:
+        opened_at = row.get("opened_at")
+        side = _usd_side(row.get("instrument", ""), row.get("bias", ""))
+        if side in used and isinstance(opened_at, (int, float)) \
+                and now - window_sec <= opened_at <= now:
+            used[side] += 1
+
+    for side, grouped in groups.items():
+        available = max(0, limit - used[side])
+        ranked = sorted(
+            grouped,
+            key=lambda item: (
+                -_entry_reward_to_risk(item[1]),
+                -_candidate_confidence(item[1]),
+                item[0],
+            ))
+        selected.extend(ranked[:available])
+
+    return [candidate for _, candidate in sorted(selected, key=lambda item: item[0])]
 
 
 def stats_message() -> str:
@@ -141,11 +215,19 @@ async def _close(bot_client, notify, s, result_R, price_now):
 async def _open(bot_client, notify, s, entry, sl, tp):
     s.update(state="in_trade", entry=entry, sl=sl, tp=tp, opened_at=time.time())
     ins = s["instrument"]
-    await deliver(bot_client, notify,
-                  f"📝 *PAPER entry* — {_bias_emoji(s['bias'])} {ins} {s['bias']}\n"
-                  f"📍 {s['label']}\n"
-                  f"🎯 Entry `{_fmtp(ins, entry)}` · SL `{_fmtp(ins, sl)}` · "
-                  f"TP `{_fmtp(ins, tp)}` ({config.PAPER_TP_R:g}R)", target=config.PAPER_ALERT_TARGET)
+    text = (f"📝 *PAPER entry* — {_bias_emoji(s['bias'])} {ins} {s['bias']}\n"
+            f"📍 {s['label']}\n"
+            f"🎯 Entry `{_fmtp(ins, entry)}` · SL `{_fmtp(ins, sl)}` · "
+            f"TP `{_fmtp(ins, tp)}` ({config.PAPER_TP_R:g}R)")
+    photo = None
+    try:
+        import chart_render
+        photo = await asyncio.to_thread(
+            chart_render.render_trade_chart, ins, s, entry, sl, tp)
+    except Exception:
+        _logger.warning("Could not render %s paper-entry chart; sending text only",
+                        ins, exc_info=True)
+    await deliver(bot_client, notify, text, target=config.PAPER_ALERT_TARGET, photo=photo)
 
 
 async def run(bot_client, notify):
@@ -159,6 +241,7 @@ async def run(bot_client, notify):
                     prices[ins] = await asyncio.to_thread(price, ins)
                 changed = False
                 now = time.time()
+                entry_candidates = []
                 for s in active:
                     p = prices.get(s["instrument"])
                     if not p:
@@ -186,14 +269,14 @@ async def run(bot_client, notify):
                             entry = p
                             sl = lo - buf
                             tp = entry + config.PAPER_TP_R * (entry - sl)
-                            await _open(bot_client, notify, s, entry, sl, tp)
-                            changed = True
+                            entry_candidates.append(
+                                {"setup": s, "entry": entry, "sl": sl, "tp": tp})
                         elif (not bull) and p <= lo - confirm:        # rejected down = confirm short
                             entry = p
                             sl = hi + buf
                             tp = entry - config.PAPER_TP_R * (sl - entry)
-                            await _open(bot_client, notify, s, entry, sl, tp)
-                            changed = True
+                            entry_candidates.append(
+                                {"setup": s, "entry": entry, "sl": sl, "tp": tp})
                         elif bull and p <= lo - inval:                # broke support = dead
                             s["state"] = "cancelled"
                             changed = True
@@ -228,6 +311,10 @@ async def run(bot_client, notify):
                             elif p <= tp:
                                 await _close(bot_client, notify, s, config.PAPER_TP_R, p)
                                 changed = True
+                for candidate in _select_entry_candidates(entry_candidates, rows, now):
+                    await _open(bot_client, notify, candidate["setup"],
+                                candidate["entry"], candidate["sl"], candidate["tp"])
+                    changed = True
                 if changed:
                     _save(rows)
         except Exception as e:  # noqa: BLE001 — never let the loop die
